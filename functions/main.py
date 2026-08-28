@@ -4,6 +4,7 @@ import io
 import csv
 import time
 import uuid
+import unicodedata
 import firebase_admin
 from firebase_functions import https_fn, options
 from slack_bolt import App
@@ -54,7 +55,8 @@ JAPANESE_DAYS = {
     secrets=["SLACK_SIGNING_SECRET", "SLACK_BOT_TOKEN"],
     region="us-central1",
     timeout_sec=120,  # 2 minutes - enough with retry logic
-    memory=options.MemoryOption.MB_256  # Default memory to reduce cost
+    memory=options.MemoryOption.MB_256,  # Default memory to reduce cost
+    max_instances=10  # Cost guard against runaway loops - headroom for Slack retries
 )
 def slack_events(req):
     # Generate unique request ID for this invocation
@@ -158,17 +160,18 @@ def parse_date_range(text):
 def find_daily_thread(client, channel_id, target_date):
     """
     Find the boss's daily thread for a specific date.
-    Threads are titled like "12/29 (Mon)" or "12/29（月）"
+    Threads are titled like "12/29", "12/29 (Mon)" or "12/29（月）"
     Returns the thread_ts if found, None otherwise.
     """
     # Format the date to match thread title patterns
     month = target_date.month
     day = target_date.day
-    # Match thread title format: "12/25 (Thu)" or "12/25（月）"
+    # Match thread title format: "12/25", "12/25 (Thu)" or "12/25（月）"
     # - (?!\d) ensures no digit after day (12/1 won't match 12/19)
-    # - \s*[（(] ensures it's followed by parenthesis (thread title format)
-    # This prevents matching dates in task content like "*12/25" or "12/25~"
-    date_regex = re.compile(rf'{month}/{day}(?!\d)\s*[（(]')
+    # The day-of-week suffix is optional: threads are often titled with the
+    # bare date. Restricting the search to the first line (below) is what
+    # keeps dates in task content like "*sandbox 10/8 (Pending)" from matching.
+    date_regex = re.compile(rf'{month}/{day}(?!\d)')
 
     try:
         # Search messages in batches to avoid timeout on large channels
@@ -188,10 +191,14 @@ def find_daily_thread(client, channel_id, target_date):
             messages = result.get("messages", [])
 
             for msg in messages:
-                msg_text = msg.get("text", "")
+                # Daily threads open with the date on their first line, while
+                # task content never does - so only that line is searched.
+                # NFKC folds the full-width digits a Japanese IME produces
+                # ("8/2９") down to ASCII so they match too.
+                first_line = msg.get("text", "").split('\n', 1)[0]
+                first_line = unicodedata.normalize("NFKC", first_line)
 
-                # Check if date pattern matches exactly (not partial)
-                if date_regex.search(msg_text):
+                if date_regex.search(first_line):
                     return msg.get("ts")
 
             # Check if there are more messages
